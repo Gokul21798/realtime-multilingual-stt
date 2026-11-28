@@ -230,6 +230,7 @@ async def websocket_transcribe(websocket: WebSocket, session_id: str):
                 await websocket.send_text(json.dumps({
                     "type": "chunk_ignored",
                     "reason": res.get("detected_language", "EMPTY"),
+                    "error": res.get("error", ""),
                     "engine": res.get("engine", ""),
                     "queue": queue_worker.metrics(),
                 }))
@@ -267,7 +268,7 @@ async def websocket_transcribe(websocket: WebSocket, session_id: str):
         pass
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def serve_index():
     root_index = os.path.join(os.path.dirname(__file__), "index.html")
     if os.path.isfile(root_index):

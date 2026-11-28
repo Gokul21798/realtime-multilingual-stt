@@ -164,7 +164,10 @@
               return [...prev, msg];
             });
             if (msg.queue) setMetrics((m) => ({ ...m, ...msg.queue }));
+            setStatusBanner(`Live (${msg.detected_language} → ${targetLang}) · ${msg.latency_ms}ms`);
             fetchSessions(search);
+          } else if (msg.type === "chunk_ignored" && msg.reason === "ERR") {
+            setStatusBanner(`Audio STT Error: ${msg.error || "Check Render GEMINI_API_KEY / logs"}`);
           }
         };
 
@@ -201,29 +204,45 @@
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
           startWaveform(stream);
 
-          // 1) If Gemini Audio STT is enabled on server, stream real 2.5s WebM audio chunks
+          // 1) If Gemini Audio STT is enabled on server, stream complete self-contained 3s WebM clips
           if (metrics.gemini_enabled && window.MediaRecorder) {
-            const recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
-            recorder.ondataavailable = async (e) => {
-              if (e.data && e.data.size > 600) {
-                const reader = new FileReader();
-                reader.onloadend = () => {
-                  const b64 = reader.result.split(",")[1];
-                  sendChunkSafe({
-                    type: "audio_chunk",
-                    audio_b64: b64,
-                    mime_type: "audio/webm",
-                    title,
-                    input_language: inputLang,
-                    target_language: targetLang,
-                    idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
-                  });
-                };
-                reader.readAsDataURL(e.data);
-              }
+            const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+              ? "audio/webm;codecs=opus"
+              : "audio/webm";
+            const startClip = () => {
+              if (!shouldReconnectRef.current) return;
+              const chunks = [];
+              const recorder = new MediaRecorder(stream, { mimeType });
+              recorder.ondataavailable = (e) => {
+                if (e.data && e.data.size > 0) chunks.push(e.data);
+              };
+              recorder.onstop = () => {
+                const fullBlob = new Blob(chunks, { type: mimeType });
+                if (fullBlob.size > 800) {
+                  const reader = new FileReader();
+                  reader.onloadend = () => {
+                    const b64 = reader.result.split(",")[1];
+                    sendChunkSafe({
+                      type: "audio_chunk",
+                      audio_b64: b64,
+                      mime_type: "audio/webm",
+                      title,
+                      input_language: inputLang,
+                      target_language: targetLang,
+                      idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+                    });
+                  };
+                  reader.readAsDataURL(fullBlob);
+                }
+                if (shouldReconnectRef.current) startClip();
+              };
+              mediaRecorderRef.current = recorder;
+              recorder.start();
+              setTimeout(() => {
+                if (recorder.state === "recording") recorder.stop();
+              }, 3000);
             };
-            recorder.start(2500);
-            mediaRecorderRef.current = recorder;
+            startClip();
             setStatusBanner(`Live Server Audio STT active · Outputting in ${targetLang}`);
           } else {
             // 2) Browser Web Speech API + Server Translation Pipeline
