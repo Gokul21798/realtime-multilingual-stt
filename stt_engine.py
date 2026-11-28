@@ -2,7 +2,16 @@ import os
 import json
 import time
 import base64
+import urllib.parse
+import urllib.request
 from typing import Dict, Any
+
+LANG_NAME_TO_CODE = {
+    "english": "en",
+    "tamil": "ta",
+    "hindi": "hi",
+    "telugu": "te",
+}
 
 
 def _parse_gemini_json(text: str, fallback_original: str, target_language: str) -> Dict[str, str]:
@@ -24,6 +33,27 @@ def _parse_gemini_json(text: str, fallback_original: str, target_language: str) 
             "translated_text": cleaned or fallback_original,
             "detected_language": "AUTO",
         }
+
+
+def _free_translate_fallback(text: str, target_language: str) -> Dict[str, str]:
+    """
+    Zero-key translation fallback using public Google Translate endpoint via urllib
+    so Tamil/Hindi/Telugu -> Target Language works even if GEMINI_API_KEY is unset.
+    """
+    tl = LANG_NAME_TO_CODE.get(target_language.lower(), "en")
+    try:
+        url = (
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto"
+            f"&tl={tl}&dt=t&q={urllib.parse.quote(text)}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        translated = "".join(part[0] for part in payload[0] if part and part[0])
+        detected = str(payload[2]).upper() if len(payload) > 2 and payload[2] else "AUTO"
+        return {"translated_text": translated.strip() or text, "detected_language": detected}
+    except Exception:
+        return {"translated_text": text, "detected_language": "AUTO"}
 
 
 def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, target_language: str) -> Dict[str, Any]:
@@ -94,15 +124,25 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
     if not raw_text:
         return {"original_text": "", "translated_text": "", "detected_language": "EMPTY", "latency_ms": 0, "engine": "none"}
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or target_language.lower() == "keep original":
+    if target_language.lower() == "keep original":
         lang_tag = input_language.split("-")[0].upper() if input_language and input_language != "auto" else "AUTO"
         return {
             "original_text": raw_text,
             "translated_text": raw_text,
             "detected_language": lang_tag,
             "latency_ms": int((time.perf_counter() - t0) * 1000),
-            "engine": "WebSpeech Direct" if not api_key else "Keep Original",
+            "engine": "Keep Original",
+        }
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        res = _free_translate_fallback(raw_text, target_language)
+        return {
+            "original_text": raw_text,
+            "translated_text": res["translated_text"],
+            "detected_language": res["detected_language"],
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "engine": "WebSpeech + Auto-Translate Fallback",
         }
 
     try:
@@ -122,10 +162,11 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
             "engine": "Gemini 2.5 Multilingual Translator",
         }
     except Exception:
+        res = _free_translate_fallback(raw_text, target_language)
         return {
             "original_text": raw_text,
-            "translated_text": raw_text,
-            "detected_language": "AUTO",
+            "translated_text": res["translated_text"],
+            "detected_language": res["detected_language"],
             "latency_ms": int((time.perf_counter() - t0) * 1000),
-            "engine": "Fallback Direct",
+            "engine": "Auto-Translate Fallback",
         }
