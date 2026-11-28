@@ -6,7 +6,6 @@ from typing import List, Optional
 from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -153,8 +152,8 @@ def delete_transcription(item_id: int, db: Session = Depends(get_db)):
 async def websocket_transcribe(websocket: WebSocket):
     """
     Real-time bidirectional WebSocket endpoint.
-    Receives live speech chunks/interim transcripts from the browser and echoes/refines
-    them in real time, optionally persisting final transcripts to the database.
+    Receives live speech chunks/interim transcripts from the browser and refines
+    them in real time.
     """
     await websocket.accept()
     try:
@@ -182,9 +181,9 @@ async def websocket_transcribe(websocket: WebSocket):
         pass
 
 
-frontend_dir = os.path.join(os.path.dirname(__file__), "..", "frontend")
-if os.path.isdir(frontend_dir):
-    @app.get("/")
-    def serve_index():
-        return FileResponse(os.path.join(frontend_dir, "index.html"))
-    app.mount("/static", StaticFiles(directory=frontend_dir), name="static")
+@app.get("/")
+def serve_index():
+    root_index = os.path.join(os.path.dirname(__file__), "index.html")
+    if os.path.isfile(root_index):
+        return FileResponse(root_index)
+    return FileResponse(os.path.join(os.path.dirname(__file__), "..", "frontend", "index.html"))
