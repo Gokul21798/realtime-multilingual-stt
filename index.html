@@ -395,6 +395,13 @@
                 <span className="px-2.5 py-1 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 uppercase">
                   DB: {metrics.database}
                 </span>
+                <span className={`px-2.5 py-1 rounded-full border ${
+                  metrics.gemini_enabled
+                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                    : "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                }`}>
+                  {metrics.gemini_enabled ? "STT: Gemini Audio" : "STT: WebSpeech"}
+                </span>
               </div>
             </div>
           </nav>
@@ -425,10 +432,30 @@
                     <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">Spoken Input Language</label>
                     <select
                       value={inputLang}
-                      onChange={(e) => setInputLang(e.target.value)}
+                      onChange={(e) => {
+                        const nextLang = e.target.value;
+                        setInputLang(nextLang);
+                        if (isRecording && !metrics.gemini_enabled && recognitionRef.current) {
+                          try {
+                            recognitionRef.current.lang = nextLang === "auto" ? "en-IN" : nextLang;
+                            recognitionRef.current.stop();
+                            setTimeout(() => {
+                              try {
+                                recognitionRef.current.lang = nextLang === "auto" ? "en-IN" : nextLang;
+                                recognitionRef.current.start();
+                              } catch (_) {}
+                            }, 250);
+                            setStatusBanner(`Switched mic to ${nextLang === "auto" ? "en-IN" : nextLang} → Translating to ${targetLang}`);
+                          } catch (_) {}
+                        }
+                      }}
                       className="w-full bg-transparent text-sm font-medium text-sky-300 focus:outline-none"
                     >
-                      <option value="auto" className="bg-slate-900">Auto-Detect (Mixed TA / HI / TE / EN)</option>
+                      <option value="auto" className="bg-slate-900">
+                        {metrics.gemini_enabled
+                          ? "Auto-Detect (Mixed TA / HI / TE / EN)"
+                          : "Auto-Detect (Needs GEMINI_API_KEY · EN only)"}
+                      </option>
                       <option value="ta-IN" className="bg-slate-900">Tamil / Tanglish (ta-IN)</option>
                       <option value="hi-IN" className="bg-slate-900">Hindi / Hinglish (hi-IN)</option>
                       <option value="te-IN" className="bg-slate-900">Telugu (te-IN)</option>
@@ -451,6 +478,11 @@
                     </select>
                   </div>
                 </div>
+                {!metrics.gemini_enabled && inputLang === "auto" && (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2 text-xs text-amber-200">
+                    ⚠️ <strong>Auto-Detect</strong> requires <code className="mono text-amber-100">GEMINI_API_KEY</code> on Render. Without it, Chrome listens in English only — select <strong>Tamil (ta-IN)</strong>, <strong>Hindi (hi-IN)</strong>, or <strong>Telugu (te-IN)</strong> above to speak in that language.
+                  </div>
+                )}
 
                 {/* Live Audio Waveform + Mic Action */}
                 <div className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 flex flex-col sm:flex-row items-center gap-4">
