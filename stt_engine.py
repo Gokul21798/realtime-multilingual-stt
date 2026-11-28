@@ -90,18 +90,36 @@ def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, tar
             f"(if target_language is 'Keep Original', copy original_text). "
             f"Return ONLY valid JSON: {{\"original_text\": \"...\", \"translated_text\": \"...\", \"detected_language\": \"...\"}}."
         )
-        resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
-                instruction,
-            ],
-        )
+        models_to_try = [
+            os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
+            "gemini-3.8-flash",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+        ]
+        seen = []
+        resp = None
+        last_exc = None
+        for m in models_to_try:
+            if m and m not in seen:
+                seen.append(m)
+                try:
+                    resp = client.models.generate_content(
+                        model=m,
+                        contents=[
+                            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
+                            instruction,
+                        ],
+                    )
+                    break
+                except Exception as me:
+                    last_exc = me
+        if resp is None:
+            raise last_exc
         parsed = _parse_gemini_json(resp.text or "", "", target_language)
         return {
             **parsed,
             "latency_ms": int((time.perf_counter() - t0) * 1000),
-            "engine": "Gemini 2.5 Audio + Translation",
+            "engine": "Gemini Audio + Translation",
         }
     except Exception as exc:
         return {
@@ -154,12 +172,30 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
             f"2) Translate accurately into {target_language} while preserving names and technical terms. "
             f"Return ONLY valid JSON: {{\"original_text\": \"{raw_text}\", \"translated_text\": \"...\", \"detected_language\": \"...\"}}."
         )
-        resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        models_to_try = [
+            os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
+            "gemini-3.8-flash",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+        ]
+        seen = []
+        resp = None
+        last_exc = None
+        for m in models_to_try:
+            if m and m not in seen:
+                seen.append(m)
+                try:
+                    resp = client.models.generate_content(model=m, contents=prompt)
+                    break
+                except Exception as me:
+                    last_exc = me
+        if resp is None:
+            raise last_exc
         parsed = _parse_gemini_json(resp.text or "", raw_text, target_language)
         return {
             **parsed,
             "latency_ms": int((time.perf_counter() - t0) * 1000),
-            "engine": "Gemini 2.5 Multilingual Translator",
+            "engine": "Gemini Multilingual Translator",
         }
     except Exception:
         res = _free_translate_fallback(raw_text, target_language)
