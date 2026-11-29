@@ -93,8 +93,6 @@ def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, tar
         models_to_try = [
             os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
             "gemini-3.8-flash",
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
         ]
         seen = []
         resp = None
@@ -175,8 +173,6 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
         models_to_try = [
             os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
             "gemini-3.8-flash",
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
         ]
         seen = []
         resp = None
