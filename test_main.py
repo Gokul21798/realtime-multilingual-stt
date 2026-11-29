@@ -85,3 +85,26 @@ def test_websocket_resume_and_crud():
     del_res = client.delete(f"/api/sessions/{sid}")
     assert del_res.status_code == 200
     assert client.get(f"/api/sessions/{sid}").status_code == 404
+
+
+def test_quota_cooldown_skips_gemini(monkeypatch=None):
+    import stt_engine
+    prev_key = os.environ.get("GEMINI_API_KEY")
+    if monkeypatch is not None:
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    else:
+        os.environ["GEMINI_API_KEY"] = "test-key"
+    stt_engine._mark_quota_exhausted()
+    try:
+        res = stt_engine.process_audio_chunk("AAAA", "audio/webm", "auto", "English")
+        assert res["detected_language"] == "QUOTA"  # Gemini not called during cooldown
+        m = client.get("/api/metrics").json()
+        assert m["gemini_quota_exhausted"] is True
+        assert m["gemini_retry_after_s"] > 0
+    finally:
+        stt_engine._quota_blocked_until = 0.0
+        if monkeypatch is None:
+            if prev_key is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = prev_key

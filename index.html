@@ -64,6 +64,10 @@
       const streamRef = useRef(null);
       const geminiLoopRef = useRef(false);
       const quotaHitRef = useRef(false);
+      const targetLangRef = useRef(targetLang);
+      const titleRef = useRef(title);
+      useEffect(() => { targetLangRef.current = targetLang; }, [targetLang]);
+      useEffect(() => { titleRef.current = title; }, [title]);
       const QUOTA_FALLBACK_LANG = "hi-IN"; // hi-IN also recognises English words (Hinglish)
       const SILENCE_RMS_THRESHOLD = 0.015;
 
@@ -169,7 +173,7 @@
               return [...prev, msg];
             });
             if (msg.queue) setMetrics((m) => ({ ...m, ...msg.queue }));
-            setStatusBanner(`Live (${msg.detected_language} → ${targetLang}) · ${msg.latency_ms}ms`);
+            setStatusBanner(`Live (${msg.detected_language} → ${targetLangRef.current}) · ${msg.latency_ms}ms`);
             fetchSessions(search);
           } else if (msg.type === "chunk_ignored") {
             const errStr = String(msg.error || "");
@@ -231,9 +235,9 @@
               sendChunkSafe({
                 type: "final_text",
                 text: text.trim(),
-                title,
+                title: titleRef.current,
                 input_language: rec.lang,
-                target_language: targetLang,
+                target_language: targetLangRef.current,
                 idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
               });
             } else {
@@ -314,9 +318,9 @@
                         type: "audio_chunk",
                         audio_b64: b64,
                         mime_type: "audio/webm",
-                        title,
+                        title: titleRef.current,
                         input_language: inputLang,
-                        target_language: targetLang,
+                        target_language: targetLangRef.current,
                         idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
                       });
                     };
@@ -385,6 +389,7 @@
         if (isRecording) stopRecording();
         const nextId = genUUID();
         setSessionId(nextId);
+        setTitle(`Session · ${new Date().toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`);
         setSegments([]);
         setElapsed(0);
         setStatusBanner("Started fresh session");
@@ -492,11 +497,15 @@
                   DB: {metrics.database}
                 </span>
                 <span className={`px-2.5 py-1 rounded-full border ${
-                  metrics.gemini_enabled
+                  metrics.gemini_enabled && !(metrics.gemini_quota_exhausted || quotaHitRef.current)
                     ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
                     : "bg-amber-500/15 border-amber-500/30 text-amber-300"
                 }`}>
-                  {metrics.gemini_enabled ? "STT: Gemini Audio" : "STT: WebSpeech"}
+                  {metrics.gemini_enabled && (metrics.gemini_quota_exhausted || quotaHitRef.current)
+                    ? "STT: WebSpeech (Gemini quota)"
+                    : metrics.gemini_enabled
+                      ? "STT: Gemini Audio"
+                      : "STT: WebSpeech"}
                 </span>
               </div>
             </div>
@@ -565,7 +574,14 @@
                     <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1">Target Output Language (Translated)</label>
                     <select
                       value={targetLang}
-                      onChange={(e) => setTargetLang(e.target.value)}
+                      onChange={(e) => {
+                        const nextTarget = e.target.value;
+                        setTargetLang(nextTarget);
+                        targetLangRef.current = nextTarget;
+                        if (isRecording) {
+                          setStatusBanner(`Switched output → ${nextTarget} (live)`);
+                        }
+                      }}
                       className="w-full bg-transparent text-sm font-medium text-emerald-300 focus:outline-none"
                     >
                       <option value="English" className="bg-slate-900">English</option>

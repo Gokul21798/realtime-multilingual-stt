@@ -57,4 +57,4 @@ Open `http://localhost:8000` in Chrome and allow microphone access.
 ```bash
 pytest -v         # or: python3 test_main.py
 ```
-All 3 tests pass (`test_health_and_metrics`, `test_idempotency_prevents_duplicates`, `test_websocket_resume_and_crud`).
+All 4 tests pass (`test_health_and_metrics`, `test_idempotency_prevents_duplicates`, `test_websocket_resume_and_crud`, `test_quota_cooldown_skips_gemini`).
