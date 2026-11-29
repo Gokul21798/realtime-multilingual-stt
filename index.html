@@ -61,6 +61,11 @@
       const unsentBufferRef = useRef([]);
       const shouldReconnectRef = useRef(false);
       const retryCountRef = useRef(0);
+      const streamRef = useRef(null);
+      const geminiLoopRef = useRef(false);
+      const quotaHitRef = useRef(false);
+      const QUOTA_FALLBACK_LANG = "hi-IN"; // hi-IN also recognises English words (Hinglish)
+      const SILENCE_RMS_THRESHOLD = 0.015;
 
       useEffect(() => {
         localStorage.setItem("vox_active_session", sessionId);
@@ -167,11 +172,11 @@
             setStatusBanner(`Live (${msg.detected_language} → ${targetLang}) · ${msg.latency_ms}ms`);
             fetchSessions(search);
           } else if (msg.type === "chunk_ignored") {
-            if (msg.reason === "ERR") {
-              const errStr = String(msg.error || "");
-              if (errStr.includes("429") || errStr.includes("RESOURCE_EXHAUSTED")) {
-                setStatusBanner("Gemini Free Quota (20/day) reached · Switch Spoken Input to Tamil (ta-IN) / Hindi (hi-IN) / Telugu (te-IN) for unlimited free STT!");
-              } else if (errStr.includes("503") || errStr.includes("UNAVAILABLE")) {
+            const errStr = String(msg.error || "");
+            if (msg.reason === "QUOTA" || errStr.includes("429") || errStr.includes("RESOURCE_EXHAUSTED")) {
+              switchToWebSpeechFallback();
+            } else if (msg.reason === "ERR") {
+              if (errStr.includes("503") || errStr.includes("UNAVAILABLE")) {
                 setStatusBanner("Gemini Audio busy (503) · Retrying next clip or select Tamil (ta-IN) directly for instant STT");
               } else {
                 setStatusBanner(`Audio STT Error: ${errStr || "Check Render GEMINI_API_KEY / logs"}`);
@@ -207,45 +212,118 @@
         }
       };
 
+      const startWebSpeech = (lang) => {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+          setStatusBanner("Microphone wave active · Use Chrome/Edge for WebSpeech or type below");
+          return false;
+        }
+        const rec = new SpeechRecognition();
+        const effectiveLang = lang === "auto" ? "en-IN" : lang;
+        rec.lang = effectiveLang;
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.onresult = (event) => {
+          let interim = "";
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const text = event.results[i][0].transcript;
+            if (event.results[i].isFinal) {
+              sendChunkSafe({
+                type: "final_text",
+                text: text.trim(),
+                title,
+                input_language: rec.lang,
+                target_language: targetLang,
+                idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+              });
+            } else {
+              interim += text;
+            }
+          }
+          setInterimText(interim);
+        };
+        rec.start();
+        recognitionRef.current = rec;
+        return true;
+      };
+
+      const switchToWebSpeechFallback = () => {
+        quotaHitRef.current = true;
+        if (geminiLoopRef.current) {
+          geminiLoopRef.current = false;
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+            try { mediaRecorderRef.current.stop(); } catch (_) {}
+          }
+          setInputLang(QUOTA_FALLBACK_LANG);
+          startWebSpeech(QUOTA_FALLBACK_LANG);
+        }
+        setStatusBanner("Gemini free quota reached · Switched to browser speech (hi-IN). Change Spoken Input to Tamil/Telugu/English anytime.");
+      };
+
       const startRecording = async () => {
         shouldReconnectRef.current = true;
         connectWebSocket(sessionId);
 
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          streamRef.current = stream;
           startWaveform(stream);
 
-          // 1) If Gemini Audio STT is enabled on server, stream complete self-contained 3s WebM clips
-          if (inputLang === "auto" && metrics.gemini_enabled && window.MediaRecorder) {
+          const geminiUsable = metrics.gemini_enabled && !metrics.gemini_quota_exhausted && !quotaHitRef.current;
+
+          // 1) If Gemini Audio STT is enabled and usable, stream complete self-contained 3s WebM clips
+          if (inputLang === "auto" && geminiUsable && window.MediaRecorder) {
+            geminiLoopRef.current = true;
             const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
               ? "audio/webm;codecs=opus"
               : "audio/webm";
             const startClip = () => {
-              if (!shouldReconnectRef.current) return;
+              if (!shouldReconnectRef.current || !geminiLoopRef.current) return;
               const chunks = [];
+              let peakRms = 0;
+              const rmsTimer = setInterval(() => {
+                if (analyserRef.current) {
+                  const timeData = new Uint8Array(analyserRef.current.fftSize);
+                  analyserRef.current.getByteTimeDomainData(timeData);
+                  let sumSq = 0;
+                  for (let i = 0; i < timeData.length; i++) {
+                    const norm = (timeData[i] - 128) / 128;
+                    sumSq += norm * norm;
+                  }
+                  const rms = Math.sqrt(sumSq / timeData.length);
+                  if (rms > peakRms) peakRms = rms;
+                }
+              }, 100);
+
               const recorder = new MediaRecorder(stream, { mimeType });
               recorder.ondataavailable = (e) => {
                 if (e.data && e.data.size > 0) chunks.push(e.data);
               };
               recorder.onstop = () => {
-                const fullBlob = new Blob(chunks, { type: mimeType });
-                if (fullBlob.size > 800) {
-                  const reader = new FileReader();
-                  reader.onloadend = () => {
-                    const b64 = reader.result.split(",")[1];
-                    sendChunkSafe({
-                      type: "audio_chunk",
-                      audio_b64: b64,
-                      mime_type: "audio/webm",
-                      title,
-                      input_language: inputLang,
-                      target_language: targetLang,
-                      idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
-                    });
-                  };
-                  reader.readAsDataURL(fullBlob);
+                clearInterval(rmsTimer);
+                if (!geminiLoopRef.current) return;
+                if (peakRms < SILENCE_RMS_THRESHOLD) {
+                  setStatusBanner("Listening · Silence skipped (no Gemini request used)");
+                } else {
+                  const fullBlob = new Blob(chunks, { type: mimeType });
+                  if (fullBlob.size > 800) {
+                    const reader = new FileReader();
+                    reader.onloadend = () => {
+                      const b64 = reader.result.split(",")[1];
+                      sendChunkSafe({
+                        type: "audio_chunk",
+                        audio_b64: b64,
+                        mime_type: "audio/webm",
+                        title,
+                        input_language: inputLang,
+                        target_language: targetLang,
+                        idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+                      });
+                    };
+                    reader.readAsDataURL(fullBlob);
+                  }
                 }
-                if (shouldReconnectRef.current) startClip();
+                if (shouldReconnectRef.current && geminiLoopRef.current) startClip();
               };
               mediaRecorderRef.current = recorder;
               recorder.start();
@@ -255,37 +333,14 @@
             };
             startClip();
             setStatusBanner(`Live Server Audio STT active · Outputting in ${targetLang}`);
+          } else if (inputLang === "auto" && metrics.gemini_enabled && !geminiUsable) {
+            quotaHitRef.current = true;
+            setInputLang(QUOTA_FALLBACK_LANG);
+            startWebSpeech(QUOTA_FALLBACK_LANG);
+            setStatusBanner("Gemini free quota reached · Switched to browser speech (hi-IN). Change Spoken Input to Tamil/Telugu/English anytime.");
           } else {
             // 2) Browser Web Speech API + Server Translation Pipeline
-            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRecognition) {
-              setStatusBanner("Microphone wave active · Use Chrome/Edge for WebSpeech or type below");
-            } else {
-              const rec = new SpeechRecognition();
-              rec.lang = inputLang === "auto" ? "en-IN" : inputLang;
-              rec.continuous = true;
-              rec.interimResults = true;
-              rec.onresult = (event) => {
-                let interim = "";
-                for (let i = event.resultIndex; i < event.results.length; i++) {
-                  const text = event.results[i][0].transcript;
-                  if (event.results[i].isFinal) {
-                    sendChunkSafe({
-                      type: "final_text",
-                      text: text.trim(),
-                      title,
-                      input_language: inputLang,
-                      target_language: targetLang,
-                      idempotency_key: `${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
-                    });
-                  } else {
-                    interim += text;
-                  }
-                }
-                setInterimText(interim);
-              };
-              rec.start();
-              recognitionRef.current = rec;
+            if (startWebSpeech(inputLang)) {
               setStatusBanner(`Listening (${inputLang}) → Translating to ${targetLang}`);
             }
           }
@@ -299,10 +354,17 @@
 
       const stopRecording = () => {
         shouldReconnectRef.current = false;
-        if (recognitionRef.current) recognitionRef.current.stop();
+        geminiLoopRef.current = false;
+        if (recognitionRef.current) {
+          try { recognitionRef.current.stop(); } catch (_) {}
+          recognitionRef.current = null;
+        }
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-          mediaRecorderRef.current.stop();
-          mediaRecorderRef.current.stream.getTracks().forEach((t) => t.stop());
+          try { mediaRecorderRef.current.stop(); } catch (_) {}
+        }
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
         }
         if (audioCtxRef.current) audioCtxRef.current.close();
         if (animRef.current) cancelAnimationFrame(animRef.current);
@@ -312,7 +374,11 @@
         setWsState("standby");
         setInterimText("");
         drawIdleWave();
-        setStatusBanner("Paused · Click Start/Resume anytime to continue this same session");
+        if (quotaHitRef.current) {
+          setStatusBanner("Paused · Gemini free quota reached, so Auto-Detect uses browser speech for now. Click Start to continue.");
+        } else {
+          setStatusBanner("Paused · Click Start/Resume anytime to continue this same session");
+        }
       };
 
       const startNewSession = () => {
@@ -482,9 +548,11 @@
                       className="w-full bg-transparent text-sm font-medium text-sky-300 focus:outline-none"
                     >
                       <option value="auto" className="bg-slate-900">
-                        {metrics.gemini_enabled
-                          ? "Auto-Detect (Mixed TA / HI / TE / EN)"
-                          : "Auto-Detect (Needs GEMINI_API_KEY · EN only)"}
+                        {metrics.gemini_enabled && (metrics.gemini_quota_exhausted || quotaHitRef.current)
+                          ? "Auto-Detect (Gemini quota reached · uses browser speech)"
+                          : metrics.gemini_enabled
+                            ? "Auto-Detect (Mixed TA / HI / TE / EN)"
+                            : "Auto-Detect (Needs GEMINI_API_KEY · EN only)"}
                       </option>
                       <option value="ta-IN" className="bg-slate-900">Tamil / Tanglish (ta-IN)</option>
                       <option value="hi-IN" className="bg-slate-900">Hindi / Hinglish (hi-IN)</option>

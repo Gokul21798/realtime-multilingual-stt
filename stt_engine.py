@@ -13,6 +13,27 @@ LANG_NAME_TO_CODE = {
     "telugu": "te",
 }
 
+QUOTA_COOLDOWN_SECONDS = int(os.getenv("GEMINI_QUOTA_COOLDOWN_SECONDS", "900"))
+_quota_blocked_until = 0.0
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg
+
+
+def _mark_quota_exhausted() -> None:
+    global _quota_blocked_until
+    _quota_blocked_until = time.time() + QUOTA_COOLDOWN_SECONDS
+
+
+def gemini_quota_status() -> Dict[str, Any]:
+    rem = max(0, int(_quota_blocked_until - time.time()))
+    return {
+        "gemini_quota_exhausted": rem > 0,
+        "gemini_retry_after_s": rem,
+    }
+
 
 def _parse_gemini_json(text: str, fallback_original: str, target_language: str) -> Dict[str, str]:
     cleaned = text.strip()
@@ -73,13 +94,23 @@ def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, tar
             "engine": "Browser WebSpeech Fallback (Set GEMINI_API_KEY for Server Audio STT)",
         }
 
+    if gemini_quota_status()["gemini_quota_exhausted"]:
+        return {
+            "original_text": "",
+            "translated_text": "",
+            "detected_language": "QUOTA",
+            "error": "429 RESOURCE_EXHAUSTED (Gemini free quota reached, cooling down)",
+            "latency_ms": 0,
+            "engine": "Gemini Audio Quota Cooldown",
+        }
+
     try:
         from google import genai
         from google.genai import types
 
         audio_bytes = base64.b64decode(audio_b64)
         if len(audio_bytes) < 500:
-            return {"original_text": "", "translated_text": "", "detected_language": "SILENCE", "latency_ms": 0, "engine": "gemini-2.5-flash"}
+            return {"original_text": "", "translated_text": "", "detected_language": "SILENCE", "latency_ms": 0, "engine": "Gemini Audio"}
 
         client = genai.Client(api_key=api_key)
         instruction = (
@@ -120,10 +151,13 @@ def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, tar
             "engine": "Gemini Audio + Translation",
         }
     except Exception as exc:
+        is_quota = _is_quota_error(exc)
+        if is_quota:
+            _mark_quota_exhausted()
         return {
             "original_text": "",
             "translated_text": "",
-            "detected_language": "ERR",
+            "detected_language": "QUOTA" if is_quota else "ERR",
             "error": str(exc),
             "latency_ms": int((time.perf_counter() - t0) * 1000),
             "engine": "Gemini Audio Error",
@@ -151,7 +185,7 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
         }
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    if not api_key or gemini_quota_status()["gemini_quota_exhausted"]:
         res = _free_translate_fallback(raw_text, target_language)
         return {
             "original_text": raw_text,
@@ -193,7 +227,9 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
             "latency_ms": int((time.perf_counter() - t0) * 1000),
             "engine": "Gemini Multilingual Translator",
         }
-    except Exception:
+    except Exception as exc:
+        if _is_quota_error(exc):
+            _mark_quota_exhausted()
         res = _free_translate_fallback(raw_text, target_language)
         return {
             "original_text": raw_text,

@@ -20,7 +20,7 @@ from database import (
     delete_session,
 )
 from queue_worker import queue_worker
-from stt_engine import process_audio_chunk, translate_and_refine_text
+from stt_engine import process_audio_chunk, translate_and_refine_text, gemini_quota_status
 
 init_db()
 
@@ -73,6 +73,7 @@ class ManualSegmentCreate(BaseModel):
     text: str = Field(..., min_length=1)
 
 
+@app.get("/health")
 @app.get("/api/health")
 def health():
     return {
@@ -88,6 +89,7 @@ def metrics():
     return {
         "database": "postgresql" if use_postgres() else "sqlite",
         "gemini_enabled": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        **gemini_quota_status(),
         **queue_worker.metrics(),
     }
 
