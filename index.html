@@ -166,8 +166,19 @@
             if (msg.queue) setMetrics((m) => ({ ...m, ...msg.queue }));
             setStatusBanner(`Live (${msg.detected_language} → ${targetLang}) · ${msg.latency_ms}ms`);
             fetchSessions(search);
-          } else if (msg.type === "chunk_ignored" && msg.reason === "ERR") {
-            setStatusBanner(`Audio STT Error: ${msg.error || "Check Render GEMINI_API_KEY / logs"}`);
+          } else if (msg.type === "chunk_ignored") {
+            if (msg.reason === "ERR") {
+              const errStr = String(msg.error || "");
+              if (errStr.includes("429") || errStr.includes("RESOURCE_EXHAUSTED")) {
+                setStatusBanner("Gemini Free Quota (20/day) reached · Switch Spoken Input to Tamil (ta-IN) / Hindi (hi-IN) / Telugu (te-IN) for unlimited free STT!");
+              } else if (errStr.includes("503") || errStr.includes("UNAVAILABLE")) {
+                setStatusBanner("Gemini Audio busy (503) · Retrying next clip or select Tamil (ta-IN) directly for instant STT");
+              } else {
+                setStatusBanner(`Audio STT Error: ${errStr || "Check Render GEMINI_API_KEY / logs"}`);
+              }
+            } else {
+              setStatusBanner(`Listening (${msg.reason || "SILENCE"}) · Speak clearly or select Tamil/Hindi/Telugu directly`);
+            }
           }
         };
 
@@ -205,7 +216,7 @@
           startWaveform(stream);
 
           // 1) If Gemini Audio STT is enabled on server, stream complete self-contained 3s WebM clips
-          if (metrics.gemini_enabled && window.MediaRecorder) {
+          if (inputLang === "auto" && metrics.gemini_enabled && window.MediaRecorder) {
             const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
               ? "audio/webm;codecs=opus"
               : "audio/webm";
@@ -454,7 +465,7 @@
                       onChange={(e) => {
                         const nextLang = e.target.value;
                         setInputLang(nextLang);
-                        if (isRecording && !metrics.gemini_enabled && recognitionRef.current) {
+                        if (isRecording && recognitionRef.current) {
                           try {
                             recognitionRef.current.lang = nextLang === "auto" ? "en-IN" : nextLang;
                             recognitionRef.current.stop();
