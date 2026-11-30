@@ -1,17 +1,25 @@
-import uuid
 import asyncio
-from typing import Optional
+import uuid
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query
 
-from app.db.database import (
+from app.db.repository import (
+    delete_session,
     ensure_session,
     get_session_with_segments,
     list_sessions,
-    update_session_meta,
     update_segment_text,
-    delete_session,
+    update_session_meta,
+)
+from app.schemas import (
+    DeleteSessionOut,
+    ManualSegmentCreate,
+    SegmentOut,
+    SegmentUpdate,
+    SessionCreate,
+    SessionOut,
+    SessionUpdate,
 )
 from app.services.stt_engine import translate_and_refine_text
 from app.workers.queue_worker import queue_worker
@@ -19,32 +27,9 @@ from app.workers.queue_worker import queue_worker
 router = APIRouter()
 
 
-class SessionCreate(BaseModel):
-    session_id: Optional[str] = None
-    title: str = Field(default="Live Multilingual Session", max_length=200)
-    input_language: str = Field(default="auto", max_length=50)
-    target_language: str = Field(default="English", max_length=50)
-
-
-class SessionUpdate(BaseModel):
-    title: Optional[str] = Field(default=None, max_length=200)
-    target_language: Optional[str] = Field(default=None, max_length=50)
-    status: Optional[str] = Field(default=None, max_length=30)
-
-
-class SegmentUpdate(BaseModel):
-    translated_text: str = Field(..., min_length=1)
-
-
-class ManualSegmentCreate(BaseModel):
-    title: str = Field(default="Live Multilingual Session", max_length=200)
-    input_language: str = Field(default="auto", max_length=50)
-    target_language: str = Field(default="English", max_length=50)
-    text: str = Field(..., min_length=1)
-
-
-@router.post("/api/sessions", status_code=201)
-def create_session(payload: SessionCreate):
+@router.post("/api/sessions", status_code=201, response_model=SessionOut)
+def create_session(payload: SessionCreate) -> Dict[str, Any]:
+    """Create a new transcription session or return an existing one by ID."""
     sid = payload.session_id or str(uuid.uuid4())
     ensure_session(
         session_id=sid,
@@ -52,24 +37,34 @@ def create_session(payload: SessionCreate):
         input_language=payload.input_language,
         target_language=payload.target_language,
     )
-    return get_session_with_segments(sid)
+    sess = get_session_with_segments(sid)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return sess
 
 
-@router.get("/api/sessions")
-def get_all_sessions(q: Optional[str] = None):
-    return list_sessions(q=q)
+@router.get("/api/sessions", response_model=List[SessionOut])
+def get_all_sessions(
+    q: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> List[Dict[str, Any]]:
+    """List transcription sessions with optional SQL search and pagination."""
+    return list_sessions(q=q, limit=limit, offset=offset)
 
 
-@router.get("/api/sessions/{session_id}")
-def get_one_session(session_id: str):
+@router.get("/api/sessions/{session_id}", response_model=SessionOut)
+def get_one_session(session_id: str) -> Dict[str, Any]:
+    """Retrieve a single session and its ordered transcript segments."""
     sess = get_session_with_segments(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
     return sess
 
 
-@router.put("/api/sessions/{session_id}")
-def edit_session(session_id: str, payload: SessionUpdate):
+@router.put("/api/sessions/{session_id}", response_model=SessionOut)
+def edit_session(session_id: str, payload: SessionUpdate) -> Dict[str, Any]:
+    """Update session metadata such as title, target language, or status."""
     sess = update_session_meta(
         session_id=session_id,
         title=payload.title,
@@ -81,23 +76,26 @@ def edit_session(session_id: str, payload: SessionUpdate):
     return sess
 
 
-@router.delete("/api/sessions/{session_id}")
-def remove_session(session_id: str):
+@router.delete("/api/sessions/{session_id}", response_model=DeleteSessionOut)
+def remove_session(session_id: str) -> DeleteSessionOut:
+    """Delete a session and cascade-remove all associated segments."""
     if not delete_session(session_id):
         raise HTTPException(status_code=404, detail="Session not found")
-    return {"deleted": True, "session_id": session_id}
+    return DeleteSessionOut(deleted=True, session_id=session_id)
 
 
-@router.put("/api/segments/{segment_id}")
-def edit_segment(segment_id: int, payload: SegmentUpdate):
+@router.put("/api/segments/{segment_id}", response_model=SegmentOut)
+def edit_segment(segment_id: int, payload: SegmentUpdate) -> Dict[str, Any]:
+    """Edit the translated text of an individual transcript segment."""
     seg = update_segment_text(segment_id=segment_id, translated_text=payload.translated_text)
     if not seg:
         raise HTTPException(status_code=404, detail="Segment not found")
     return seg
 
 
-@router.post("/api/sessions/{session_id}/segments", status_code=201)
-async def add_manual_segment(session_id: str, payload: ManualSegmentCreate):
+@router.post("/api/sessions/{session_id}/segments", status_code=201, response_model=SessionOut)
+async def add_manual_segment(session_id: str, payload: ManualSegmentCreate) -> Dict[str, Any]:
+    """Translate a manually submitted text segment and enqueue it for persistence."""
     queue_worker.start()
     existing = get_session_with_segments(session_id)
     seq = (existing["segments"][-1]["sequence_num"] + 1) if (existing and existing["segments"]) else 1
@@ -121,4 +119,7 @@ async def add_manual_segment(session_id: str, payload: ManualSegmentCreate):
         "target_language": payload.target_language,
     })
     await queue_worker.queue.join()
-    return get_session_with_segments(session_id)
+    sess = get_session_with_segments(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return sess

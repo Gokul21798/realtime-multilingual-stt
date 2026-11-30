@@ -1,0 +1,22 @@
+[project]
+name = "voxflow-ai-studio"
+version = "2.0.0"
+description = "Real-time multilingual Speech-to-Text & Translation service with FastAPI, WebSockets, Async Queue, and SQLAlchemy 2.0."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [".venv", "venv", "__pycache__", "migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

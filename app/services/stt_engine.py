@@ -1,21 +1,32 @@
-import json
-from app.core.config import get_settings
-import time
 import base64
+import json
+import time
 import urllib.parse
 import urllib.request
-from typing import Dict, Any
+from typing import Any, Dict, List
 
-LANG_NAME_TO_CODE = {
+from pydantic import BaseModel
+
+from app.core.config import get_settings
+
+LANG_NAME_TO_CODE: Dict[str, str] = {
     "english": "en",
     "tamil": "ta",
     "hindi": "hi",
     "telugu": "te",
 }
 
+_quota_blocked_until: float = 0.0
+
+
+class _SttStructuredOutput(BaseModel):
+    original_text: str
+    translated_text: str
+    detected_language: str
+
+
 def _quota_cooldown_seconds() -> int:
     return get_settings().GEMINI_QUOTA_COOLDOWN_SECONDS
-_quota_blocked_until = 0.0
 
 
 def _is_quota_error(exc: Exception) -> bool:
@@ -29,6 +40,7 @@ def _mark_quota_exhausted() -> None:
 
 
 def gemini_quota_status() -> Dict[str, Any]:
+    """Return whether Gemini audio/text calls are currently in quota cooldown."""
     rem = max(0, int(_quota_blocked_until - time.time()))
     return {
         "gemini_quota_exhausted": rem > 0,
@@ -36,14 +48,9 @@ def gemini_quota_status() -> Dict[str, Any]:
     }
 
 
-def _parse_gemini_json(text: str, fallback_original: str, target_language: str) -> Dict[str, str]:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.startswith("json"):
-            cleaned = cleaned[4:].strip()
+def _parse_structured_response(text: str, fallback_original: str) -> Dict[str, str]:
     try:
-        data = json.loads(cleaned)
+        data = json.loads(text.strip())
         return {
             "original_text": str(data.get("original_text", fallback_original)).strip(),
             "translated_text": str(data.get("translated_text", fallback_original)).strip(),
@@ -52,16 +59,41 @@ def _parse_gemini_json(text: str, fallback_original: str, target_language: str) 
     except Exception:
         return {
             "original_text": fallback_original,
-            "translated_text": cleaned or fallback_original,
+            "translated_text": text.strip() or fallback_original,
             "detected_language": "AUTO",
         }
 
 
+def _generate(contents: List[Any]) -> Any:
+    """Invoke Gemini with structured JSON schema output using the configured model."""
+    from google import genai
+    from google.genai import types
+
+    settings = get_settings()
+    client = genai.Client(api_key=settings.GEMINI_API_KEY.strip())
+    models_to_try = [settings.GEMINI_MODEL.strip(), "gemini-3.8-flash"]
+    seen: List[str] = []
+    last_exc: Exception = RuntimeError("No Gemini model configured")
+
+    for model_name in models_to_try:
+        if model_name and model_name not in seen:
+            seen.append(model_name)
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=_SttStructuredOutput,
+                    ),
+                )
+            except Exception as exc:
+                last_exc = exc
+    raise last_exc
+
+
 def _free_translate_fallback(text: str, target_language: str) -> Dict[str, str]:
-    """
-    Zero-key translation fallback using public Google Translate endpoint via urllib
-    so Tamil/Hindi/Telugu -> Target Language works even if GEMINI_API_KEY is unset.
-    """
+    """Zero-key translation fallback using Google Translate public web endpoint."""
     tl = LANG_NAME_TO_CODE.get(target_language.lower(), "en")
     try:
         url = (
@@ -78,12 +110,13 @@ def _free_translate_fallback(text: str, target_language: str) -> Dict[str, str]:
         return {"translated_text": text, "detected_language": "AUTO"}
 
 
-def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, target_language: str) -> Dict[str, Any]:
-    """
-    Server-side Gemini Multimodal Audio STT + Target-Language Translation.
-    Listens to real microphone audio in ANY language (Tamil, Hindi, Telugu, English, or code-mixed)
-    and outputs BOTH the original transcript and the translation in target_language.
-    """
+def process_audio_chunk(
+    audio_b64: str,
+    mime_type: str,
+    input_language: str,
+    target_language: str,
+) -> Dict[str, Any]:
+    """Transcribe and translate a base64 audio clip using Gemini multimodal STT."""
     t0 = time.perf_counter()
     api_key = get_settings().GEMINI_API_KEY.strip()
     if not api_key:
@@ -106,46 +139,30 @@ def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, tar
         }
 
     try:
-        from google import genai
         from google.genai import types
 
         audio_bytes = base64.b64decode(audio_b64)
         if len(audio_bytes) < 500:
-            return {"original_text": "", "translated_text": "", "detected_language": "SILENCE", "latency_ms": 0, "engine": "Gemini Audio"}
+            return {
+                "original_text": "",
+                "translated_text": "",
+                "detected_language": "SILENCE",
+                "latency_ms": 0,
+                "engine": "Gemini Audio",
+            }
 
-        client = genai.Client(api_key=api_key)
         instruction = (
-            f"Listen to this audio clip (spoken language hint: {input_language}). "
-            f"1) Transcribe the exact spoken words in original_text (if silence/noise, return empty string). "
-            f"2) Detect the primary spoken language code (e.g. EN, TA, HI, TE, MIXED) in detected_language. "
-            f"3) Translate/output the meaning accurately into {target_language} in translated_text "
-            f"(if target_language is 'Keep Original', copy original_text). "
-            f"Return ONLY valid JSON: {{\"original_text\": \"...\", \"translated_text\": \"...\", \"detected_language\": \"...\"}}."
+            f"Listen to the attached audio clip (spoken language hint: {input_language}). "
+            f"Transcribe the exact spoken words into original_text (empty string if silence/noise), "
+            f"detect the primary spoken language code (EN, TA, HI, TE, or MIXED) in detected_language, "
+            f"and translate the meaning into {target_language} in translated_text "
+            f"(if target_language is 'Keep Original', copy original_text)."
         )
-        models_to_try = [
-            get_settings().GEMINI_MODEL.strip(),
-            "gemini-3.8-flash",
-        ]
-        seen = []
-        resp = None
-        last_exc = None
-        for m in models_to_try:
-            if m and m not in seen:
-                seen.append(m)
-                try:
-                    resp = client.models.generate_content(
-                        model=m,
-                        contents=[
-                            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
-                            instruction,
-                        ],
-                    )
-                    break
-                except Exception as me:
-                    last_exc = me
-        if resp is None:
-            raise last_exc
-        parsed = _parse_gemini_json(resp.text or "", "", target_language)
+        resp = _generate([
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
+            instruction,
+        ])
+        parsed = _parse_structured_response(resp.text or "", "")
         return {
             **parsed,
             "latency_ms": int((time.perf_counter() - t0) * 1000),
@@ -165,15 +182,22 @@ def process_audio_chunk(audio_b64: str, mime_type: str, input_language: str, tar
         }
 
 
-def translate_and_refine_text(raw_text: str, input_language: str, target_language: str) -> Dict[str, Any]:
-    """
-    Translates & cleans text chunks (used when browser WebSpeech captures Tamil/Hindi/Telugu/English text
-    and translates it into the user's selected Target Output Language).
-    """
+def translate_and_refine_text(
+    raw_text: str,
+    input_language: str,
+    target_language: str,
+) -> Dict[str, Any]:
+    """Translate finalized text into target_language via Gemini or free fallback."""
     t0 = time.perf_counter()
     raw_text = (raw_text or "").strip()
     if not raw_text:
-        return {"original_text": "", "translated_text": "", "detected_language": "EMPTY", "latency_ms": 0, "engine": "none"}
+        return {
+            "original_text": "",
+            "translated_text": "",
+            "detected_language": "EMPTY",
+            "latency_ms": 0,
+            "engine": "none",
+        }
 
     if target_language.lower() == "keep original":
         lang_tag = input_language.split("-")[0].upper() if input_language and input_language != "auto" else "AUTO"
@@ -197,32 +221,15 @@ def translate_and_refine_text(raw_text: str, input_language: str, target_languag
         }
 
     try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        prompt = (
-            f"You are a precise multilingual translator. The user spoke: \"{raw_text}\" (input hint: {input_language}). "
-            f"1) Detect the spoken language code (EN, TA, HI, TE, MIXED). "
-            f"2) Translate accurately into {target_language} while preserving names and technical terms. "
-            f"Return ONLY valid JSON: {{\"original_text\": \"{raw_text}\", \"translated_text\": \"...\", \"detected_language\": \"...\"}}."
+        instruction = (
+            f"You are a precise multilingual translator (spoken language hint: {input_language}). "
+            f"Read the user text in the next part, copy it verbatim into original_text, "
+            f"detect the spoken language code (EN, TA, HI, TE, or MIXED) in detected_language, "
+            f"and translate it accurately into {target_language} in translated_text while preserving names and technical terms."
         )
-        models_to_try = [
-            get_settings().GEMINI_MODEL.strip(),
-            "gemini-3.8-flash",
-        ]
-        seen = []
-        resp = None
-        last_exc = None
-        for m in models_to_try:
-            if m and m not in seen:
-                seen.append(m)
-                try:
-                    resp = client.models.generate_content(model=m, contents=prompt)
-                    break
-                except Exception as me:
-                    last_exc = me
-        if resp is None:
-            raise last_exc
-        parsed = _parse_gemini_json(resp.text or "", raw_text, target_language)
+        # Pass raw user text as a separate content part to avoid prompt injection
+        resp = _generate([instruction, raw_text])
+        parsed = _parse_structured_response(resp.text or "", raw_text)
         return {
             **parsed,
             "latency_ms": int((time.perf_counter() - t0) * 1000),
