@@ -666,6 +666,11 @@
                           {seg.original_text && seg.original_text !== seg.translated_text && (
                             <p className="text-xs text-slate-400 italic">Spoken: "{seg.original_text}"</p>
                           )}
+                          {seg.translation_failed && (
+                            <p className="text-[11px] text-amber-300 mt-1">
+                              Translation unavailable (service busy) — showing original text
+                            </p>
+                          )}
                         </>
                       )}
                     </div>

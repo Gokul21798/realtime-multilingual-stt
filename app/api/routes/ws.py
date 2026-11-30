@@ -99,6 +99,7 @@ async def websocket_transcribe(websocket: WebSocket, session_id: str):
                 "translated_text": res["translated_text"],
                 "detected_language": res["detected_language"],
                 "latency_ms": res["latency_ms"],
+                "translation_failed": bool(res.get("translation_failed", False)),
                 "engine": res["engine"],
                 "queue": queue_worker.metrics(),
             }))

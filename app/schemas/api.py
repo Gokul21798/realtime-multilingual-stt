@@ -102,6 +102,7 @@ class MetricsOut(BaseModel):
     gemini_enabled: bool
     gemini_quota_exhausted: bool
     gemini_retry_after_s: int
+    gemini_text_quota_exhausted: bool = False
     queue_depth: int
     processed_count: int
     duplicate_skips: int

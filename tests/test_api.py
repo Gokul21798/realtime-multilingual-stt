@@ -129,7 +129,7 @@ def test_websocket_resume_and_crud(client):
 def test_quota_cooldown_skips_gemini(client, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     get_settings.cache_clear()
-    stt_engine._mark_quota_exhausted()
+    stt_engine._mark_quota_exhausted(get_settings().GEMINI_MODEL)
     try:
         res = stt_engine.process_audio_chunk("AAAA", "audio/webm", "auto", "English")
         assert res["detected_language"] == "QUOTA"  # Gemini not called during cooldown
@@ -137,7 +137,7 @@ def test_quota_cooldown_skips_gemini(client, monkeypatch):
         assert m["gemini_quota_exhausted"] is True
         assert m["gemini_retry_after_s"] > 0
     finally:
-        stt_engine._quota_blocked_until = 0.0
+        stt_engine._quota_blocked_until.clear()
         get_settings.cache_clear()
 
 
@@ -149,7 +149,7 @@ def test_gemini_mock_success_path(client, monkeypatch):
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     get_settings.cache_clear()
-    stt_engine._quota_blocked_until = 0.0
+    stt_engine._quota_blocked_until.clear()
 
     fake_audio = base64.b64encode(b"x" * 600).decode("ascii")
 
@@ -202,7 +202,7 @@ def test_gemini_mock_429_sets_cooldown(client, monkeypatch):
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     get_settings.cache_clear()
-    stt_engine._quota_blocked_until = 0.0
+    stt_engine._quota_blocked_until.clear()
     fake_audio = base64.b64encode(b"x" * 600).decode("ascii")
 
     class _FakeModels:
@@ -230,7 +230,7 @@ def test_gemini_mock_429_sets_cooldown(client, monkeypatch):
         m = client.get("/api/metrics").json()
         assert m["gemini_quota_exhausted"] is True
     finally:
-        stt_engine._quota_blocked_until = 0.0
+        stt_engine._quota_blocked_until.clear()
         get_settings.cache_clear()
 
 
@@ -246,3 +246,82 @@ def test_fallback_used_when_no_key(monkeypatch):
     assert res["translated_text"] == "fallback:Vanakkam"
     assert res["detected_language"] == "TA"
     assert "Fallback" in res["engine"]
+
+
+def test_audio_429_does_not_block_text_translation(client, monkeypatch):
+    import json
+    import sys
+    import types
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    get_settings.cache_clear()
+    stt_engine._quota_blocked_until.clear()
+
+    audio_model = get_settings().GEMINI_MODEL
+    text_model = get_settings().GEMINI_TEXT_MODEL
+    stt_engine._mark_quota_exhausted(audio_model)
+
+    called_models = []
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.text = json.dumps(payload)
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config=None):
+            called_models.append(model)
+            return _FakeResp({
+                "original_text": "Vanakkam",
+                "translated_text": "Hello",
+                "detected_language": "TA",
+            })
+
+    class _FakeClient:
+        def __init__(self, api_key):
+            self.models = _FakeModels()
+
+    fake_types = types.SimpleNamespace(
+        GenerateContentConfig=lambda **kw: kw,
+        Part=types.SimpleNamespace(from_bytes=lambda data, mime_type: {"data": data, "mime_type": mime_type}),
+    )
+    fake_genai = types.SimpleNamespace(Client=_FakeClient, types=fake_types)
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    try:
+        audio_res = stt_engine.process_audio_chunk("AAAA", "audio/webm", "auto", "English")
+        assert audio_res["detected_language"] == "QUOTA"
+
+        status = stt_engine.gemini_quota_status()
+        assert status["gemini_quota_exhausted"] is True
+        assert status["gemini_text_quota_exhausted"] is False
+
+        text_res = stt_engine.translate_and_refine_text("Vanakkam", "ta-IN", "English")
+        assert text_res["translated_text"] == "Hello"
+        assert text_res["translation_failed"] is False
+        assert called_models == [text_model]
+    finally:
+        stt_engine._quota_blocked_until.clear()
+        get_settings.cache_clear()
+
+
+def test_fallback_failure_sets_translation_failed_and_hint_lang(monkeypatch):
+    import urllib.request
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    get_settings.cache_clear()
+
+    def _boom(*args, **kwargs):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+
+    try:
+        res = stt_engine.translate_and_refine_text("Vanakkam nanba", "ta-IN", "English")
+        assert res["translation_failed"] is True
+        assert res["translated_text"] == "Vanakkam nanba"
+        assert res["detected_language"] == "TA"
+    finally:
+        get_settings.cache_clear()

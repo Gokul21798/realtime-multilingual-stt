@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     SQLITE_PATH: str = ""
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.8-flash"
+    GEMINI_TEXT_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_QUOTA_COOLDOWN_SECONDS: int = 900
     CORS_ORIGINS: str = "*"
     LOG_LEVEL: str = "INFO"
