@@ -27,7 +27,6 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    init_db()
 
     application = FastAPI(
         title="Procucev Real-Time Multilingual STT & Translation Studio",

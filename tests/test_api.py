@@ -1,5 +1,6 @@
 import uuid
 from sqlalchemy import func, select
+from app.core.config import get_settings
 from app.db.models import TranscriptSegment
 from app.db.repository import insert_segment_idempotent, get_session_with_segments
 from app.db.session import SessionLocal
@@ -127,6 +128,7 @@ def test_websocket_resume_and_crud(client):
 
 def test_quota_cooldown_skips_gemini(client, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    get_settings.cache_clear()
     stt_engine._mark_quota_exhausted()
     try:
         res = stt_engine.process_audio_chunk("AAAA", "audio/webm", "auto", "English")
@@ -136,6 +138,7 @@ def test_quota_cooldown_skips_gemini(client, monkeypatch):
         assert m["gemini_retry_after_s"] > 0
     finally:
         stt_engine._quota_blocked_until = 0.0
+        get_settings.cache_clear()
 
 
 def test_gemini_mock_success_path(client, monkeypatch):
@@ -145,6 +148,7 @@ def test_gemini_mock_success_path(client, monkeypatch):
     import types
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    get_settings.cache_clear()
     stt_engine._quota_blocked_until = 0.0
 
     fake_audio = base64.b64encode(b"x" * 600).decode("ascii")
@@ -197,6 +201,7 @@ def test_gemini_mock_429_sets_cooldown(client, monkeypatch):
     import types
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    get_settings.cache_clear()
     stt_engine._quota_blocked_until = 0.0
     fake_audio = base64.b64encode(b"x" * 600).decode("ascii")
 
@@ -226,10 +231,12 @@ def test_gemini_mock_429_sets_cooldown(client, monkeypatch):
         assert m["gemini_quota_exhausted"] is True
     finally:
         stt_engine._quota_blocked_until = 0.0
+        get_settings.cache_clear()
 
 
 def test_fallback_used_when_no_key(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    get_settings.cache_clear()
     monkeypatch.setattr(
         stt_engine,
         "_free_translate_fallback",
