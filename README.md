@@ -37,7 +37,7 @@ VoxFlow AI Studio is a web application where a user speaks in real time — in *
 python -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8000
 ```
 Open `http://localhost:8000` in Chrome and allow microphone access.
 
@@ -50,11 +50,11 @@ Open `http://localhost:8000` in Chrome and allow microphone access.
   ```bash
   docker compose up -d db
   export DATABASE_URL=postgresql://stt_user:stt_password@localhost:5432/stt_db
-  uvicorn main:app --reload --port 8000
+  uvicorn app.main:app --reload --port 8000
   ```
 
 ### Automated Tests
 ```bash
-pytest -v         # or: python3 test_main.py
+pytest -v         # or: pytest -v
 ```
 All 4 tests pass (`test_health_and_metrics`, `test_idempotency_prevents_duplicates`, `test_websocket_resume_and_crud`, `test_quota_cooldown_skips_gemini`).
